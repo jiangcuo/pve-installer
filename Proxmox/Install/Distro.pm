@@ -309,8 +309,10 @@ sub grub_mkconfig {
         syscmd("chroot $targetdir /usr/sbin/update-grub") == 0
             || die "unable to update boot loader config\n";
     } else {
-        syscmd("chroot $targetdir /usr/sbin/grub2-mkconfig -o $GRUB_CFG_RPM") == 0
-            || die "unable to update boot loader config (grub2-mkconfig)\n";
+        # proxmox-kernel-helper's update-grub picks the distribution's layout:
+        # EFI/<vendor>/grub.cfg on EFI (ESP must be mounted), else $GRUB_CFG_RPM
+        syscmd("chroot $targetdir /usr/sbin/update-grub") == 0
+            || die "unable to update boot loader config (update-grub)\n";
     }
 }
 
@@ -343,12 +345,12 @@ sub grub_install_efi {
         return syscmd("chroot $targetdir /usr/sbin/grub-install"
             . " --target $target --no-floppy --bootloader-id='$bootloader_id' $dev");
     } else {
-        $bootloader_id //= 'pxvirt';
-        # openEuler grub2 ships a grubenv symlink that grub2-install fails to
-        # write through; remove it so the install can recreate a fresh file.
-        syscmd("rm -f $targetdir/boot/grub2/grubenv");
-        return syscmd("chroot $targetdir /usr/sbin/grub2-install"
-            . " --target $target --no-floppy --bootloader-id='$bootloader_id' $dev");
+        # No grub of our own: the distribution's shim and grub2-efi-<arch>
+        # packages own EFI/<vendor>/ and EFI/BOOT/ (fallback path). The
+        # proxmox-kernel-helper grub-install wrapper only verifies those files,
+        # writes EFI/<vendor>/grubenv + grub.cfg and creates the NVRAM entry
+        # from the distribution's BOOT<ARCH>.CSV. $bootloader_id is unused.
+        return syscmd("chroot $targetdir /usr/sbin/grub-install $dev");
     }
 }
 

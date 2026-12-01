@@ -633,8 +633,59 @@ sub prepare_proxmox_boot_esp {
 	rockchip_dtb_setup($espdev, $targetdir,1);
 }
 
+# openEuler/Kylin/...: the base system and the product packages are installed
+# before the ESP is mounted, so whatever they ship below /boot/efi (shim,
+# grub2-efi-<arch>) ended up on the root file system. Mount the ESP and move
+# those files onto it, so the ESP matches what the packages expect.
+sub mount_rpm_esp {
+    my ($espdev, $targetdir) = @_;
+
+    my $efidir = "$targetdir/boot/efi";
+    my $staging = "$targetdir/boot/.efi-rootfs";
+
+    syscmd("rm -rf $staging");
+    mkdir $efidir if ! -d $efidir;
+    rename($efidir, $staging) || die "unable to move $efidir aside - $!\n";
+    mkdir($efidir, 0700) || die "unable to create $efidir - $!\n";
+
+    syscmd("mount -n $espdev -t vfat $efidir") == 0 ||
+	die "unable to mount $espdev\n";
+
+    if (syscmd("cp -r $staging/. $efidir/") != 0) {
+	syscmd("umount $efidir");
+	die "unable to copy EFI files onto $espdev\n";
+    }
+    syscmd("rm -rf $staging");
+}
+
+# openEuler/Kylin/...: no grub of our own, see Distro::grub_install_efi. The
+# ESP is mounted by mount_rpm_esp for the whole bootloader setup.
+sub prepare_rpm_grub_efi_boot_esp {
+    my ($dev, $espdev, $targetdir, $mounted_esp) = @_;
+
+    if (!defined($mounted_esp) || $espdev ne $mounted_esp) {
+	warn "skipping EFI boot setup on '$espdev', only the first ESP is used\n";
+	return;
+    }
+
+    my $arch = get_host_arch();
+    my $rc = Proxmox::Install::Distro::grub_install_efi($targetdir, $dev, $arch);
+    if ($rc != 0) {
+	my $run_env = Proxmox::Install::RunEnv::get();
+	if ($run_env->{boot_type} eq 'efi') {
+	    die "unable to set up the EFI boot loader on '$dev'\n";
+	} else {
+	    warn "unable to set up the EFI boot loader on '$dev', ignoring (not booted using UEFI)\n";
+	}
+    }
+    rockchip_dtb_setup($espdev, $targetdir, 0);
+}
+
 sub prepare_grub_efi_boot_esp {
-    my ($dev, $espdev, $targetdir) = @_;
+    my ($dev, $espdev, $targetdir, $mounted_esp) = @_;
+
+    return prepare_rpm_grub_efi_boot_esp($dev, $espdev, $targetdir, $mounted_esp)
+	if !Proxmox::Install::Distro::is_debian($targetdir);
 
     syscmd("mount -n $espdev -t vfat $targetdir/boot/efi") == 0 ||
 	die "unable to mount $espdev\n";
@@ -1367,6 +1418,22 @@ _EOD
 	    syscmd("mount -n --bind /dev $targetdir/dev");
 
 	    my $bootloader_err_list = [];
+
+	    # openEuler/RPM: keep the ESP (the one from /etc/fstab) mounted for the
+	    # whole bootloader setup - grub2-install for BIOS writes through the
+	    # /boot/grub2/grubenv symlink into it, and update-grub writes the
+	    # distribution's EFI/<vendor>/grub.cfg.
+	    my $rpm_esp;
+	    if (!Proxmox::Install::Distro::is_debian($targetdir) && !$use_zfs && !$use_btrfs
+		&& scalar(@$bootdevinfo) && $bootdevinfo->[0]->{esp}) {
+		$rpm_esp = $bootdevinfo->[0]->{esp};
+		eval { mount_rpm_esp($rpm_esp, $targetdir) };
+		if (my $err = $@) {
+		    push @$bootloader_err_list, $err;
+		    $rpm_esp = undef;
+		}
+	    }
+
 	    eval {
 		Proxmox::Install::Distro::mkinitramfs($targetdir);
 
@@ -1390,7 +1457,7 @@ _EOD
 			}
 
 			if (my $esp = $di->{esp}) {
-			    eval { prepare_grub_efi_boot_esp($dev, $esp, $targetdir) };
+			    eval { prepare_grub_efi_boot_esp($dev, $esp, $targetdir, $rpm_esp) };
 			    push @$bootloader_err_list, $@ if $@;
 			}
 		    }
@@ -1399,6 +1466,11 @@ _EOD
 		Proxmox::Install::Distro::grub_mkconfig($targetdir);
 	    };
 	    push @$bootloader_err_list, $@ if $@;
+
+	    if ($rpm_esp) {
+		syscmd("umount $targetdir/boot/efi") == 0 ||
+		    warn "unable to umount $targetdir/boot/efi\n";
+	    }
 
 	    if (scalar(@$bootloader_err_list) > 0) {
 		$bootloader_err = "bootloader setup errors:\n";
